@@ -1,0 +1,9 @@
+.work/
+__pycache__/
+*.apk
+*.dex
+*.class
+*.jar
+*.keystore
+*.jks
+local.properties

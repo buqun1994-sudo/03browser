@@ -1,0 +1,11 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.ninepointnine.browser.uicheck">
+    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="36" />
+    <application android:label="03browser UI check" android:debuggable="true">
+        <uses-library android:name="android.test.runner" android:required="false" />
+    </application>
+    <instrumentation
+        android:name=".Runner"
+        android:targetPackage="com.ninepointnine.credentialfixture"
+        android:label="03browser UI check" />
+</manifest>

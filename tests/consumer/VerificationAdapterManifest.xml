@@ -1,0 +1,16 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.ninepointnine.browser">
+    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <queries>
+        <package android:name="com.ninepointnine.music" />
+        <package android:name="com.ninepointnine.music.test" />
+        <package android:name="com.ninepointnine.credentialfixture" />
+    </queries>
+    <application android:label="Verification adapter fixture" android:allowBackup="false" android:debuggable="true">
+        <activity android:name=".CredentialLoginLaunchActivity" android:exported="true"
+            android:theme="@android:style/Theme.NoDisplay" />
+        <activity android:name=".CredentialVerificationActivity" android:exported="false"
+            android:theme="@android:style/Theme.Material.Light.NoActionBar" android:process=":site_verification"
+            android:taskAffinity="com.ninepointnine.browser.verification" />
+    </application>
+</manifest>
