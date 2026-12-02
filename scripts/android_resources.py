@@ -8,8 +8,8 @@ OLD_PACKAGE = 'org.cromite.cromite'
 PACKAGE = 'com.ninepointnine.browser'
 UPSTREAM_VERSION_NAME = '138.0.7204.184'
 UPSTREAM_VERSION_CODE = 720418400
-VERSION_NAME = UPSTREAM_VERSION_NAME + '-03.5'
-VERSION_CODE = UPSTREAM_VERSION_CODE + 5
+VERSION_NAME = UPSTREAM_VERSION_NAME + '-03.6'
+VERSION_CODE = UPSTREAM_VERSION_CODE + 6
 ANDROID = 'http://schemas.android.com/apk/res/android'
 AUTOMOTIVE_TOOLBAR_LAYOUTS = frozenset({
     'res/layout/automotive_layout_with_vertical_back_button_toolbar.xml',
