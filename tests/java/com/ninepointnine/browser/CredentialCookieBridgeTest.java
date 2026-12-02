@@ -16,7 +16,9 @@ public final class CredentialCookieBridgeTest {
             deliveries++; count = cookies.size();
             if (!cookies.isEmpty()) httpOnly = cookies.get(0).httpOnly;
         }
+        String cause;
         @Override public void onError(String code) { error = code; }
+        @Override public void onDiagnostic(String code) { cause = code; }
     }
     public static void main(String[] args) throws Exception {
         CredentialCookiePolicy.Request music = r("https://music.example.com/account", "sid");
@@ -82,15 +84,18 @@ public final class CredentialCookieBridgeTest {
 
         Reply nullArray = new Reply(); CredentialCookieBridge.fetch(music, nullArray);
         CredentialCookieBridge.onNativeCookies(newest(), null); Handler.drain();
-        ok(nullArray.deliveries == 0 && "cookie_read_failed".equals(nullArray.error), "null native result returns error");
+        ok(nullArray.deliveries == 0 && "cookie_read_failed".equals(nullArray.error)
+                && "native_cookie_array_missing".equals(nullArray.cause), "null native result returns a distinct cause");
         Reply badSchema = new Reply(); CredentialCookieBridge.fetch(music, badSchema);
         CredentialCookieBridge.onNativeCookies(newest(), new Object[]{new Object()}); Handler.drain();
-        ok(badSchema.deliveries == 0 && "cookie_read_failed".equals(badSchema.error), "unknown native schema fail closed");
+        ok(badSchema.deliveries == 0 && "cookie_read_failed".equals(badSchema.error)
+                && "native_cookie_schema_mismatch".equals(badSchema.cause), "unknown native schema fails closed with a distinct cause");
         Reply oversize = new Reply(); CredentialCookieBridge.fetch(music, oversize);
         CanonicalCookie huge = c("sid", ".example.com", "/", "");
         char[] chars = new char[16385]; Arrays.fill(chars, 'x'); huge.b = new String(chars);
         CredentialCookieBridge.onNativeCookies(newest(), new Object[]{huge}); Handler.drain();
-        ok(oversize.deliveries == 0 && oversize.error != null, "oversized credentials never partially delivered");
+        ok(oversize.deliveries == 0 && "cookie_read_failed".equals(oversize.error)
+                && "native_cookie_value_too_large".equals(oversize.cause), "oversized credentials never partially delivered");
         org.chromium.chrome.browser.profiles.Profile ephemeral = new org.chromium.chrome.browser.profiles.Profile();
         ok(!CredentialCookieBridge.isEphemeralProfile(ephemeral), "normal profile cannot serve a temporary request");
         ephemeral.incognito = true;

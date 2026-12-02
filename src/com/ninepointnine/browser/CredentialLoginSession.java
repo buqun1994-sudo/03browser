@@ -27,6 +27,7 @@ import org.json.JSONObject;
 final class CredentialLoginSession implements CredentialLoginFlow.Owner {
     static final String EXTRA_RESULT_CALLBACK = "result_callback";
     static final String EXTRA_RETURN_CALLBACK = "return_callback";
+    private static final String EXTRA_DIAGNOSTICS = "diagnostics_callback";
     private final Context context;
     private final CredentialCookiePolicy.Request request;
     private final String loginUrl, label;
@@ -38,6 +39,7 @@ final class CredentialLoginSession implements CredentialLoginFlow.Owner {
     private CredentialTemporaryTab temporary;
     private Messenger verificationControl;
     private final PendingIntent resultCallback, returnCallback;
+    private final ResultReceiver diagnostics;
     private final CredentialLoginSessionState state;
     private final Handler main = new Handler(Looper.getMainLooper());
     private CredentialCookieBridge.Handle handle;
@@ -48,10 +50,11 @@ final class CredentialLoginSession implements CredentialLoginFlow.Owner {
 
     private CredentialLoginSession(Context context, CredentialCookiePolicy.Request request, String loginUrl,
             List<String> required, String label, PendingIntent resultCallback, PendingIntent returnCallback,
-            int protocol, boolean includeSiteCookies, boolean anyRequired, String document) {
+            int protocol, boolean includeSiteCookies, boolean anyRequired, String document, ResultReceiver diagnostics) {
         this.context = context.getApplicationContext();
         this.request = request; this.loginUrl = loginUrl; this.label = label;
         this.resultCallback = resultCallback; this.returnCallback = returnCallback;
+        this.diagnostics = diagnostics;
         this.protocol = protocol;
         this.includeSiteCookies = includeSiteCookies;
         this.document = document;
@@ -60,59 +63,91 @@ final class CredentialLoginSession implements CredentialLoginFlow.Owner {
         this.state = new CredentialLoginSessionState(required, anyRequired);
     }
 
+    private static final class LaunchFailure extends IllegalArgumentException {
+        LaunchFailure(String code) { super(code); }
+    }
+
     static CredentialLoginSession create(Context context, Intent input) {
-        if (input == null || !CredentialRequestActivity.ACTION_REQUEST.equals(input.getAction())
-                || !input.getBooleanExtra(CredentialRequestActivity.EXTRA_LOGIN_FLOW, false)) {
-            throw new IllegalArgumentException("invalid_login_request");
-        }
+        if (input == null) throw new LaunchFailure("login_intent_missing");
+        if (!CredentialRequestActivity.ACTION_REQUEST.equals(input.getAction())) throw new LaunchFailure("login_action_invalid");
+        if (!input.getBooleanExtra(CredentialRequestActivity.EXTRA_LOGIN_FLOW, false)) throw new LaunchFailure("login_flow_not_requested");
         Object rawResult = input.getExtras() == null ? null : input.getExtras().get(EXTRA_RESULT_CALLBACK);
         Object rawReturn = input.getExtras() == null ? null : input.getExtras().get(EXTRA_RETURN_CALLBACK);
-        if (!(rawResult instanceof PendingIntent) || !(rawReturn instanceof PendingIntent))
-            throw new IllegalArgumentException("login_callbacks_required");
+        if (!(rawResult instanceof PendingIntent)) throw new LaunchFailure("login_result_callback_invalid");
+        if (!(rawReturn instanceof PendingIntent)) throw new LaunchFailure("login_return_callback_invalid");
         PendingIntent result = (PendingIntent) rawResult, back = (PendingIntent) rawReturn;
         String creator = result.getCreatorPackage();
         if (creator == null || creator.isEmpty() || !creator.equals(back.getCreatorPackage()))
-            throw new IllegalArgumentException("login_callback_creator_mismatch");
+            throw new LaunchFailure("login_callback_creator_mismatch");
         String actualLabel;
         try {
             ApplicationInfo info = context.getPackageManager().getApplicationInfo(creator, 0);
             actualLabel = context.getPackageManager().getApplicationLabel(info).toString();
-        } catch (Exception ignored) { throw new IllegalArgumentException("login_callback_creator_unavailable"); }
+        } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {
+            throw new LaunchFailure("login_callback_creator_unavailable");
+        } catch (SecurityException ignored) { throw new LaunchFailure("login_callback_creator_denied"); }
         int protocol = input.getIntExtra("protocol_version", 1);
-        if (protocol != 1 && (protocol != 2 || !MusicCredentialCaller.allowed(creator)))
-            throw new IllegalArgumentException("unsupported_login_protocol");
-        Collection<?> names = names(input.getExtras().get(CredentialRequestActivity.EXTRA_COOKIE_NAMES));
-        CredentialCookiePolicy.Request request = CredentialCookiePolicy.validate(
+        if (protocol != 1 && protocol != 2) throw new LaunchFailure("unsupported_login_protocol");
+        if (protocol == 2 && !MusicCredentialCaller.allowed(creator)) throw new LaunchFailure("login_caller_not_allowed");
+        Collection<?> names = names(input.getExtras().get(CredentialRequestActivity.EXTRA_COOKIE_NAMES), "site_");
+        CredentialCookiePolicy.Request request = validate("site_",
                 input.getStringExtra(CredentialRequestActivity.EXTRA_SITE_URL), names,
                 input.getStringExtra(CredentialRequestActivity.EXTRA_REQUEST_ID));
         String url = input.getStringExtra(CredentialRequestActivity.EXTRA_LOGIN_URL);
         if (url == null) url = request.siteUrl;
-        CredentialCookiePolicy.Request login = CredentialCookiePolicy.validate(url, names, request.requestId);
+        CredentialCookiePolicy.Request login = validate("login_", url, names, request.requestId);
         java.net.URI site = java.net.URI.create(request.siteUrl), destination = java.net.URI.create(url);
         boolean sameOrigin = request.host.equals(login.host) && port(site) == port(destination);
         String document = protocol == 2 ? input.getStringExtra("bootstrap_html") : null;
         if (protocol == 1 && !sameOrigin || document != null && !sameOrigin)
-            throw new IllegalArgumentException("login_origin_mismatch");
-        if (document != null && (document.isEmpty() || document.length() > 300000 || !site.getRawPath().equals("/")))
-            throw new IllegalArgumentException("invalid_login_document");
+            throw new LaunchFailure("login_origin_mismatch");
+        if (document != null) {
+            if (document.isEmpty()) throw new LaunchFailure("login_document_empty");
+            if (document.length() > 300000) throw new LaunchFailure("login_document_too_large");
+            if (!site.getRawPath().equals("/")) throw new LaunchFailure("login_document_site_path_invalid");
+        }
         Object rawRequired = input.getExtras().get(CredentialRequestActivity.EXTRA_REQUIRED_COOKIE_NAMES);
-        List<String> required = CredentialCookiePolicy.validate(request.siteUrl,
-                rawRequired == null ? names : names(rawRequired), request.requestId).names;
-        if (!request.names.containsAll(required)) throw new IllegalArgumentException("required_cookie_not_requested");
+        List<String> required = validate("required_", request.siteUrl,
+                rawRequired == null ? names : names(rawRequired, "required_"), request.requestId).names;
+        if (!request.names.containsAll(required)) throw new LaunchFailure("required_cookie_not_requested");
         String destinationLabel = safeName(input.getStringExtra("caller_display_name"));
         if (destinationLabel == null) destinationLabel = safeName(actualLabel);
         if (destinationLabel == null) destinationLabel = creator;
         return new CredentialLoginSession(context, request, url, required,
                 "完成登录并返回" + destinationLabel, result, back, protocol,
                 protocol == 2 && input.getBooleanExtra("include_site_cookies", false),
-                protocol == 2 && input.getBooleanExtra("match_any_required_cookie", false), document);
+                protocol == 2 && input.getBooleanExtra("match_any_required_cookie", false), document,
+                diagnosticCallback(input, creator, protocol));
     }
     static CredentialLoginSession acceptVerification(Context context, Intent input) {
         CredentialLoginSession session = create(context, input);
-        if (session.document == null) throw new IllegalArgumentException("invalid_login_document");
+        if (session.document == null) throw new LaunchFailure("login_document_missing");
         return session;
     }
-    static void rejectLaunch(Context context, Intent input) {
+
+    private static ResultReceiver diagnosticCallback(Intent input, String creator, int protocol) {
+        if (protocol != 2 || !MusicCredentialCaller.allowed(creator)) return null;
+        try {
+            Object value = input.getExtras().get(EXTRA_DIAGNOSTICS);
+            return value instanceof ResultReceiver ? (ResultReceiver) value : null;
+        } catch (RuntimeException ignored) { return null; }
+    }
+
+    private static void emit(ResultReceiver callback, String code, Integer status) {
+        if (callback == null) return;
+        try {
+            Bundle data = new Bundle();
+            data.putString("code", code);
+            if (status != null) data.putInt("status", status);
+            callback.send(1, data);
+        } catch (RuntimeException ignored) { /* Observing a login never owns its outcome. */ }
+    }
+
+    boolean observing() { return diagnostics != null; }
+    void observe(String code) { emit(diagnostics, code, null); }
+    void observe(String code, int status) { emit(diagnostics, code, status); }
+
+    static void rejectLaunch(Context context, Intent input, RuntimeException failure) {
         try {
             if (input == null || input.getExtras() == null) return;
             Object rawResult = input.getExtras().get(EXTRA_RESULT_CALLBACK);
@@ -121,22 +156,29 @@ final class CredentialLoginSession implements CredentialLoginFlow.Owner {
             PendingIntent result = (PendingIntent) rawResult, back = (PendingIntent) rawReturn;
             String creator = result.getCreatorPackage();
             if (creator == null || !creator.equals(back.getCreatorPackage())) return;
+            int protocol = input.getIntExtra("protocol_version", 1);
+            ResultReceiver diagnostics = diagnosticCallback(input, creator, protocol);
+            emit(diagnostics, failure instanceof LaunchFailure ? failure.getMessage() : "login_intent_read_failed", null);
             context.getPackageManager().getApplicationInfo(creator, 0);
             Intent error = new Intent().putExtra("error_code", "invalid_request").putExtra("status", "canceled")
-                    .putExtra("protocol_version", input.getIntExtra("protocol_version", 1))
+                    .putExtra("protocol_version", protocol)
                     .putExtra(CredentialRequestActivity.EXTRA_SITE_URL, input.getStringExtra(CredentialRequestActivity.EXTRA_SITE_URL))
                     .putExtra("result_code", Activity.RESULT_CANCELED)
                     .putExtra(CredentialRequestActivity.EXTRA_REQUEST_ID, input.getStringExtra(CredentialRequestActivity.EXTRA_REQUEST_ID));
-            result.send(context, Activity.RESULT_CANCELED, error);
-            back.send();
+            deliver(context, result, back, Activity.RESULT_CANCELED, error, diagnostics);
         } catch (Exception ignored) { /* Invalid or vanished callers never open a waiting page. */ }
     }
 
     private static int port(java.net.URI uri) { return uri.getPort() < 0 ? 443 : uri.getPort(); }
-    private static Collection<?> names(Object value) {
+    private static CredentialCookiePolicy.Request validate(String prefix, String url, Collection<?> names, String id) {
+        try { return CredentialCookiePolicy.validate(url, names, id); }
+        catch (CredentialCookiePolicy.ValidationFailure failure) { throw new LaunchFailure(prefix + failure.getMessage()); }
+    }
+
+    private static Collection<?> names(Object value, String prefix) {
         if (value instanceof String[]) return Arrays.asList((String[]) value);
         if (value instanceof ArrayList<?>) return (ArrayList<?>) value;
-        throw new IllegalArgumentException("cookie_names_required");
+        throw new LaunchFailure(prefix + (value == null ? "cookie_names_missing" : "cookie_names_wrong_type"));
     }
     private static String safeName(String value) {
         if (value == null) return null;
@@ -151,11 +193,13 @@ final class CredentialLoginSession implements CredentialLoginFlow.Owner {
 
     boolean abandonFor(CredentialLoginSession replacement) {
         if (!state.supersede(resultCallback.getCreatorPackage(), replacement.resultCallback.getCreatorPackage())) return false;
+        observe("browser_request_superseded");
         retire();
         return true;
     }
 
     void launch() {
+        observe("browser_request_accepted");
         if (!CredentialLoginFlow.begin(this)) { fail("login_flow_busy"); return; }
         main.post(new Runnable() {
             @Override public void run() {
@@ -167,10 +211,21 @@ final class CredentialLoginSession implements CredentialLoginFlow.Owner {
                             main.postDelayed(loginTimeout, 240000);
                             temporary = new CredentialTemporaryTab(context, CredentialLoginSession.this, loginUrl);
                             temporary.open();
+                            observe("temporary_tab_dispatched");
                         } else {
                             openVerification();
+                            observe("verification_window_dispatched");
                         }
-                    } catch (RuntimeException ignored) { fail("login_open_failed"); }
+                    } catch (android.content.ActivityNotFoundException ignored) {
+                        observe(temporary != null ? "temporary_tab_component_missing" : "verification_component_missing");
+                        fail("login_open_failed");
+                    } catch (SecurityException ignored) {
+                        observe(temporary != null ? "temporary_tab_open_denied" : "verification_window_open_denied");
+                        fail("login_open_failed");
+                    } catch (RuntimeException ignored) {
+                        observe(temporary != null ? "temporary_tab_open_failed" : "verification_window_open_failed");
+                        fail("login_open_failed");
+                    }
                     return;
                 }
                 Intent open = new Intent(Intent.ACTION_VIEW, Uri.parse(loginUrl));
@@ -210,6 +265,7 @@ final class CredentialLoginSession implements CredentialLoginFlow.Owner {
                 .putStringArrayListExtra(CredentialRequestActivity.EXTRA_REQUIRED_COOKIE_NAMES, new ArrayList<>(required))
                 .putExtra("include_site_cookies", includeSiteCookies).putExtra("match_any_required_cookie", anyRequired)
                 .putExtra("completion_label", label).putExtra("bootstrap_html", document);
+        if (diagnostics != null) open.putExtra(EXTRA_DIAGNOSTICS, diagnostics);
         document = null;
         context.startActivity(open);
         main.postDelayed(verificationLeaseTimeout, 250000);
@@ -246,16 +302,24 @@ final class CredentialLoginSession implements CredentialLoginFlow.Owner {
     @Override public String completionLabel() { return label; }
     @Override public void returnFromLogin() {
         if (!state.beginFetch(CredentialLoginFlow.isBrowserReady(this))) return;
+        observe("cookie_fetch_started");
         CredentialLoginFlow.setFetching(this, true);
         main.postDelayed(timeout, 15000);
         try {
             CredentialCookieBridge.Listener listener = new CredentialCookieBridge.Listener() {
                 @Override public void onCookies(List<CredentialCookiePolicy.Cookie> cookies) { received(cookies); }
                 @Override public void onError(String code) { fail(code); }
+                @Override public void onDiagnostic(String code) { observe(code); }
             };
             handle = protocol == 1 ? CredentialCookieBridge.fetch(request, listener)
                     : CredentialCookieBridge.fetchTemporary(request, temporary.profile(), includeSiteCookies, listener);
-        } catch (Exception ignored) { fail("cookie_store_unavailable"); }
+        } catch (ReflectiveOperationException ignored) {
+            observe("cookie_fetch_bridge_failed"); fail("cookie_store_unavailable");
+        } catch (IllegalStateException ignored) {
+            observe("cookie_fetch_profile_unavailable"); fail("cookie_store_unavailable");
+        } catch (SecurityException ignored) {
+            observe("cookie_fetch_denied"); fail("cookie_store_unavailable");
+        } catch (Exception ignored) { observe("cookie_fetch_start_failed"); fail("cookie_store_unavailable"); }
     }
     private void received(List<CredentialCookiePolicy.Cookie> cookies) { received(cookies, false); }
 
@@ -282,6 +346,7 @@ final class CredentialLoginSession implements CredentialLoginFlow.Owner {
             disposeFetch();
             if (reply == CredentialLoginSessionState.Reply.RETRY) {
                 if (webView) { fail("verification_incomplete"); return; }
+                observe(found.isEmpty() ? "cookie_fetch_no_site_cookies" : "cookie_fetch_required_cookie_missing");
                 CredentialLoginFlow.setFetching(this, false);
                 CredentialLoginFlow.showRetry(this);
                 return;
@@ -295,33 +360,61 @@ final class CredentialLoginSession implements CredentialLoginFlow.Owner {
             json.put("cookies", array); json.put("missing_names", missing);
             String payload = json.toString();
             if (payload.length() > 131072) { fail("result_too_large"); return; }
+            observe("browser_credentials_ready");
             send(Activity.RESULT_OK, base(status).putExtra(CredentialRequestActivity.EXTRA_CREDENTIALS_JSON, payload));
         } catch (Exception ignored) { fail("result_encoding_failed"); }
     }
     @Override public void cancelFromLogin() {
-        if (state.cancel(CredentialLoginFlow.isBrowserReady(this))) fail("user_canceled");
+        if (state.cancel(CredentialLoginFlow.isBrowserReady(this))) {
+            observe("browser_cancel_pressed");
+            fail("user_canceled");
+        }
     }
     private Intent base(String status) {
         return new Intent().putExtra("protocol_version", protocol).putExtra("status", status)
                 .putExtra(CredentialRequestActivity.EXTRA_SITE_URL, request.siteUrl)
                 .putExtra(CredentialRequestActivity.EXTRA_REQUEST_ID, request.requestId);
     }
-    private void fail(String code) { send(Activity.RESULT_CANCELED, base("canceled").putExtra("error_code", code)); }
+    private void fail(String code) {
+        if (sent) return;
+        observe(code);
+        send(Activity.RESULT_CANCELED, base("canceled").putExtra("error_code", code));
+    }
     private void send(int resultCode, Intent result) {
         if (sent) return;
         retire();
         result.putExtra("result_code", resultCode);
+        String failure = deliver(context, resultCallback, returnCallback, resultCode, result, diagnostics);
+        if (failure != null) toast(failure);
+    }
+
+    private static String deliver(Context context, PendingIntent resultCallback, PendingIntent returnCallback,
+            int resultCode, Intent result, ResultReceiver diagnostics) {
         try { resultCallback.send(context, resultCode, result); }
         catch (PendingIntent.CanceledException ignored) {
-            toast("来源应用已结束本次登录，请回到应用重新登录");
-            return;
+            emit(diagnostics, "browser_result_callback_cancelled", null);
+            return "来源应用已结束本次登录，请回到应用重新登录";
+        } catch (SecurityException ignored) {
+            emit(diagnostics, "browser_result_callback_denied", null);
+            return "登录结果暂时无法交付，请回到来源应用重试";
         } catch (RuntimeException ignored) {
-            toast("登录结果暂时无法交付，请回到来源应用重试");
-            return;
+            emit(diagnostics, "browser_result_callback_failed", null);
+            return "登录结果暂时无法交付，请回到来源应用重试";
         }
+        emit(diagnostics, "browser_result_dispatched", null);
         try { returnCallback.send(); }
-        catch (PendingIntent.CanceledException ignored) { toast("登录结果已交付，请手动返回来源应用"); }
-        catch (RuntimeException ignored) { toast("请手动返回来源应用查看登录结果"); }
+        catch (PendingIntent.CanceledException ignored) {
+            emit(diagnostics, "browser_return_callback_cancelled", null);
+            return "登录结果已交付，请手动返回来源应用";
+        } catch (SecurityException ignored) {
+            emit(diagnostics, "browser_return_callback_denied", null);
+            return "请手动返回来源应用查看登录结果";
+        } catch (RuntimeException ignored) {
+            emit(diagnostics, "browser_return_callback_failed", null);
+            return "请手动返回来源应用查看登录结果";
+        }
+        emit(diagnostics, "browser_return_dispatched", null);
+        return null;
     }
     private void retire() {
         sent = true;

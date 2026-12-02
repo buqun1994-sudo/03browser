@@ -10,8 +10,8 @@ public final class CredentialLoginLaunchActivity extends Activity {
         super.onCreate(state);
         try {
             CredentialLoginSession.create(getApplicationContext(), getIntent()).launch();
-        } catch (RuntimeException ignored) {
-            CredentialLoginSession.rejectLaunch(getApplicationContext(), getIntent());
+        } catch (RuntimeException failure) {
+            CredentialLoginSession.rejectLaunch(getApplicationContext(), getIntent(), failure);
             Toast.makeText(getApplicationContext(), "登录请求无法打开，请回到来源应用重试", Toast.LENGTH_LONG).show();
         } finally {
             finish();

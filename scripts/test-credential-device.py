@@ -17,7 +17,7 @@ from music_caller_config import DEBUG_PACKAGE, RELEASE_PACKAGE
 
 ROOT = Path(__file__).resolve().parents[1]
 
-def verification_regression(adb, expect_lost_result):
+def verification_regression(adb, expect_lost_result, diagnostics):
     """Kill only the background launcher process; the verification window must survive."""
     browser = 'com.ninepointnine.browser'
     verifier = browser + ':site_verification'
@@ -51,16 +51,17 @@ def verification_regression(adb, expect_lost_result):
         left, top, right, bottom = map(int, re.findall(r'\d+', node.get('bounds')))
         shell('input', 'tap', str((left+right)//2), str((top+bottom)//2))
 
-    def launch(caller):
+    def launch(caller, observe=False):
         component = caller + '/' + entry
         resolved = shell('cmd', 'package', 'resolve-activity', '--brief', '-n', component).splitlines()
         if not resolved or resolved[-1] not in (component, other + '/.CredentialConsumerActivity'):
             raise RuntimeError('Missing synthetic caller: ' + caller)
         shell('am', 'force-stop', caller)
-        shell('am', 'start', '-W', '-n', component, '--ez', 'verification_fixture', 'true')
+        shell('am', 'start', '-W', '-n', component, '--ez', 'verification_fixture', 'true',
+              '--ez', 'verification_diagnostics', str(observe).lower())
 
     def run_case(caller, cancel=False, kill_main=True):
-        launch(caller)
+        launch(caller, diagnostics)
         finish = '完成登录并返回FIXTURE'
         text_node(finish)
         if kill_main:
@@ -82,6 +83,8 @@ def verification_regression(adb, expect_lost_result):
             tap(text_node(finish))
         status = ('pending replies=0 returns=0' if expect_lost_result and kill_main else
                   'canceled replies=1 returns=1' if cancel else 'success replies=1 returns=1')
+        if diagnostics:
+            status += ' diagnostics=confirmed'
         text_node('verification=' + status)
         print(f'PASS {caller} main_killed={kill_main}: {status}', flush=True)
 
@@ -103,15 +106,18 @@ def main():
     parser.add_argument('--seed', action='store_true')
     parser.add_argument('--verification', action='store_true', help='run the two-process WebView regression on an isolated emulator')
     parser.add_argument('--expect-lost-result', action='store_true', help='demonstrate the old failure after the browser launcher process dies')
+    parser.add_argument('--verification-diagnostics', action='store_true', help='also validate the opt-in v2 diagnostics across processes')
     args = parser.parse_args()
     adb = [args.adb, '-s', args.serial]
     if args.verification:
         if args.seed:
             parser.error('--verification does not use ordinary browser cookies')
-        verification_regression(adb, args.expect_lost_result)
+        if args.verification_diagnostics and args.expect_lost_result:
+            parser.error('diagnostics requires the current browser fixture')
+        verification_regression(adb, args.expect_lost_result, args.verification_diagnostics)
         return
-    if args.expect_lost_result:
-        parser.error('--expect-lost-result requires --verification')
+    if args.expect_lost_result or args.verification_diagnostics:
+        parser.error('--expect-lost-result and --verification-diagnostics require --verification')
     report = []
     def instrument(launch, action, text=None, url=None):
         command=['am','instrument','-w','-e','launch',launch,'-e','action',action]

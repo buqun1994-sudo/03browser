@@ -12,7 +12,14 @@ public final class VerificationCookieHeaderTest {
         same("fixture=one; alternative=two", VerificationCookieHeader.select("fixture=one; fixture=duplicate; alternative=two", names, false));
         same(null, VerificationCookieHeader.select("fixture=value\r\nnew", names, true));
         same(null, VerificationCookieHeader.select(null, names, true));
-        System.out.println("PASS 6 verification header checks; synthetic values only");
+        same("verification_cookie_header_missing", VerificationCookieHeader.inspect(null, names, true).failure);
+        same("verification_cookie_header_empty", VerificationCookieHeader.inspect("", names, true).failure);
+        same("verification_cookie_no_required_names", VerificationCookieHeader.inspect("unrelated=value", names, true).failure);
+        same("verification_cookie_required_name_missing", VerificationCookieHeader.inspect("fixture=one", names, false).failure);
+        same("verification_cookie_value_empty", VerificationCookieHeader.inspect("fixture=", names, true).failure);
+        same("verification_cookie_value_invalid", VerificationCookieHeader.inspect("fixture=a\nb", names, true).failure);
+        same("verification_cookie_assignment_missing", VerificationCookieHeader.inspect("fixture", names, true).failure);
+        System.out.println("PASS 13 verification header checks; synthetic values only");
     }
     private static void same(String expected, String actual) {
         if (!java.util.Objects.equals(expected, actual)) throw new AssertionError("verification result mismatch");

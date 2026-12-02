@@ -47,29 +47,41 @@ public final class CredentialCookiePolicy {
         }
     }
 
+    static final class ValidationFailure extends IllegalArgumentException {
+        ValidationFailure(String code) { super(code); }
+    }
+
     public static Request validate(String siteUrl, Collection<?> requestedNames, String requestId) {
-        if (siteUrl == null || siteUrl.length() > 4096 || hasControl(siteUrl))
-            throw new IllegalArgumentException("invalid_site_url");
+        if (siteUrl == null) throw new ValidationFailure("url_missing");
+        if (siteUrl.isEmpty()) throw new ValidationFailure("url_empty");
+        if (siteUrl.length() > 4096) throw new ValidationFailure("url_too_long");
+        if (hasControl(siteUrl)) throw new ValidationFailure("url_control_character");
         final URI uri;
         try { uri = new URI(siteUrl); }
-        catch (URISyntaxException e) { throw new IllegalArgumentException("invalid_site_url"); }
+        catch (URISyntaxException e) { throw new ValidationFailure("url_parse_failed"); }
         String host = uri.getHost();
-        if (!"https".equalsIgnoreCase(uri.getScheme()) || host == null || host.isEmpty()
-                || uri.getRawUserInfo() != null || uri.getRawFragment() != null
-                || uri.isOpaque() || uri.getPort() == 0 || uri.getPort() > 65535
-                || host.endsWith(".") || host.indexOf('*') >= 0)
-            throw new IllegalArgumentException("https_site_required");
+        if (!"https".equalsIgnoreCase(uri.getScheme())) throw new ValidationFailure("url_scheme_invalid");
+        if (uri.isOpaque()) throw new ValidationFailure("url_opaque");
+        if (host == null || host.isEmpty()) throw new ValidationFailure("url_host_missing");
+        if (uri.getRawUserInfo() != null) throw new ValidationFailure("url_credentials_present");
+        if (uri.getRawFragment() != null) throw new ValidationFailure("url_fragment_present");
+        if (uri.getPort() == 0 || uri.getPort() > 65535) throw new ValidationFailure("url_port_invalid");
+        if (host.endsWith(".") || host.indexOf('*') >= 0) throw new ValidationFailure("url_host_invalid");
         host = host.toLowerCase(Locale.US);
-        if (requestedNames == null || requestedNames.isEmpty() || requestedNames.size() > MAX_NAMES)
-            throw new IllegalArgumentException("cookie_names_required");
+        if (requestedNames == null) throw new ValidationFailure("cookie_names_missing");
+        if (requestedNames.isEmpty()) throw new ValidationFailure("cookie_names_empty");
+        if (requestedNames.size() > MAX_NAMES) throw new ValidationFailure("cookie_names_too_many");
         LinkedHashSet<String> names = new LinkedHashSet<String>();
         for (Object item : requestedNames) {
-            if (!(item instanceof String) || !validName((String) item))
-                throw new IllegalArgumentException("invalid_cookie_name");
+            if (item == null) throw new ValidationFailure("cookie_name_null");
+            if (!(item instanceof String)) throw new ValidationFailure("cookie_name_wrong_type");
+            if (!validName((String) item)) throw new ValidationFailure("cookie_name_invalid");
             names.add((String) item);
         }
-        if (requestId == null || requestId.isEmpty() || requestId.length() > 128 || hasControl(requestId))
-            throw new IllegalArgumentException("invalid_request_id");
+        if (requestId == null) throw new ValidationFailure("request_id_missing");
+        if (requestId.isEmpty()) throw new ValidationFailure("request_id_empty");
+        if (requestId.length() > 128) throw new ValidationFailure("request_id_too_long");
+        if (hasControl(requestId)) throw new ValidationFailure("request_id_control_character");
         String path = uri.getRawPath();
         if (path == null || path.isEmpty()) path = "/";
         return new Request(uri.toASCIIString(), host, path, requestId, names);

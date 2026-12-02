@@ -62,9 +62,11 @@ final class CredentialTemporaryTab implements Application.ActivityLifecycleCallb
         @Override public void run() {
             if (!registered || !session.isActive()) return;
             Activity owner = activity.get();
+            String pending = owner == null ? "temporary_activity_not_created" : "temporary_activity_not_ready";
             if (owner != null && owns(owner) && !owner.isFinishing() && !owner.isDestroyed()) {
                 try {
                     Object tab = getTab(owner);
+                    pending = "temporary_tab_not_created";
                     if (tab != null) {
                         Object profile = getProfile(tab);
                         if (profile != null && !CredentialCookieBridge.isEphemeralProfile(profile)) {
@@ -74,15 +76,21 @@ final class CredentialTemporaryTab implements Application.ActivityLifecycleCallb
                         if (profile != null && getWebContents(tab) != null) {
                             boundProfile = profile;
                             CredentialLoginFlow.attach(owner);
+                            session.observe("temporary_tab_ready");
                             return;
                         }
+                        pending = profile == null ? "temporary_profile_not_ready" : "temporary_contents_not_ready";
                     }
                 } catch (ReflectiveOperationException | RuntimeException ignored) {
                     // Chromium might still be constructing the tab. Do not fall back to a normal profile.
+                    pending = "temporary_tab_bridge_failed";
                 }
             }
             if (SystemClock.uptimeMillis() < deadline) main.postDelayed(this, 150);
-            else session.temporaryFailed("temporary_tab_unavailable");
+            else {
+                session.observe(pending);
+                session.temporaryFailed("temporary_tab_unavailable");
+            }
         }
     };
 
@@ -127,7 +135,10 @@ final class CredentialTemporaryTab implements Application.ActivityLifecycleCallb
     @Override public void onActivityDestroyed(Activity candidate) {
         if (activity.get() != candidate) return;
         activity.clear();
-        if (registered && !candidate.isChangingConfigurations()) session.temporaryFailed("user_canceled");
+        if (registered && !candidate.isChangingConfigurations()) {
+            session.observe("temporary_activity_destroyed");
+            session.temporaryFailed("user_canceled");
+        }
     }
     @Override public void onActivityStarted(Activity ignored) {}
     @Override public void onActivityPaused(Activity ignored) {}

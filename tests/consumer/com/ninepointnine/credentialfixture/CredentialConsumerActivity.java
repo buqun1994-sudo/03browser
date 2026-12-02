@@ -9,6 +9,10 @@ import android.content.Intent;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.Parcel;
+import android.os.ResultReceiver;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -37,9 +41,12 @@ public final class CredentialConsumerActivity extends Activity {
     private HashSet<String> expectedNames;
     private String verificationId, verificationStatus;
     private int verificationReplies, verificationReturns;
+    private final HashSet<String> verificationEvidence = new HashSet<>();
+    private boolean checkDiagnostics;
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         if (getIntent().getBooleanExtra("verification_fixture", false)) {
+            checkDiagnostics = getIntent().getBooleanExtra("verification_diagnostics", false);
             result = new TextView(this);
             setContentView(result);
             result.post(this::requestVerification);
@@ -91,9 +98,13 @@ public final class CredentialConsumerActivity extends Activity {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent back = PendingIntent.getActivity(this, 0, backIntent, PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_IMMUTABLE);
         String document = "<!doctype html><meta name='viewport' content='width=device-width'><title>Verification fixture</title>"
+                + "<script>if(window.__mygoLoginDiagnosticsEnabled===true)window.__mygoLoginDiagnostics="
+                + "[['qishui_qr_poll_http_error',403],['qishui_qr_poll_http_error',503]];</script>"
                 + "<button style='position:fixed;left:0;top:0;width:100%;height:100%'"
                 + " onclick=\"document.cookie='sessionid=fixture-value; Path=/; Secure';"
-                + "document.cookie='ignored=fixture-value; Path=/; Secure';window.__mygoLoginState={status:'complete'};"
+                + "document.cookie='ignored=fixture-value; Path=/; Secure';window.__mygoLoginState={get status(){"
+                + "if(window.__mygoLoginDiagnostics)window.__mygoLoginDiagnostics.push(['qishui_resume_accepted']);"
+                + "return 'complete'}};"
                 + "this.textContent='Verified fixture'\">Verify fixture</button>";
         Intent open = new Intent(ACTION)
                 .setClassName("com.ninepointnine.browser", "com.ninepointnine.browser.CredentialLoginLaunchActivity")
@@ -102,7 +113,30 @@ public final class CredentialConsumerActivity extends Activity {
                 .putExtra("request_id", verificationId).putExtra("cookie_names", REQUIRED)
                 .putExtra("required_cookie_names", REQUIRED).putExtra("caller_display_name", "Fixture")
                 .putExtra("bootstrap_html", document).putExtra("result_callback", reply).putExtra("return_callback", back);
+        if (checkDiagnostics) open.putExtra("diagnostics_callback", verificationDiagnostics());
         startActivity(open);
+    }
+
+    private ResultReceiver verificationDiagnostics() {
+        ResultReceiver local = new ResultReceiver(new Handler(Looper.getMainLooper())) {
+            @Override protected void onReceiveResult(int result, Bundle data) {
+                if (result != 1 || data == null || !data.containsKey("code") || data.size() < 1 || data.size() > 2) return;
+                String code = data.getString("code");
+                if ("qishui_qr_poll_http_error".equals(code)) {
+                    int status = data.getInt("status", -1);
+                    if (status == 403 || status == 503) verificationEvidence.add(code + "_" + status);
+                } else if (data.size() == 1) {
+                    verificationEvidence.add(code);
+                }
+                showVerificationStatus();
+            }
+        };
+        Parcel parcel = Parcel.obtain();
+        try {
+            local.writeToParcel(parcel, 0);
+            parcel.setDataPosition(0);
+            return ResultReceiver.CREATOR.createFromParcel(parcel);
+        } finally { parcel.recycle(); }
     }
 
     @Override protected void onNewIntent(Intent intent) {
@@ -115,7 +149,17 @@ public final class CredentialConsumerActivity extends Activity {
     }
 
     private void showVerificationStatus() {
-        result.setText("verification=" + verificationStatus + " replies=" + verificationReplies + " returns=" + verificationReturns);
+        String report = "verification=" + verificationStatus + " replies=" + verificationReplies + " returns=" + verificationReturns;
+        if (checkDiagnostics) {
+            boolean page = verificationEvidence.contains("qishui_qr_poll_http_error_403") && verificationEvidence.contains("qishui_qr_poll_http_error_503");
+            boolean delivered = verificationEvidence.contains("verification_document_injected")
+                    && verificationEvidence.contains("browser_result_dispatched") && verificationEvidence.contains("browser_return_dispatched");
+            boolean verdict = "canceled".equals(verificationStatus) ? verificationEvidence.contains("verification_cancel_pressed")
+                    : "success".equals(verificationStatus) && verificationEvidence.contains("verification_cookie_ready")
+                            && verificationEvidence.contains("qishui_resume_accepted");
+            report += " diagnostics=" + (page && delivered && verdict ? "confirmed" : "pending");
+        }
+        result.setText(report);
     }
 
     private void receiveVerification(Intent intent) {

@@ -12,6 +12,7 @@ public final class CredentialCookieBridge {
     public interface Listener {
         void onCookies(List<CredentialCookiePolicy.Cookie> cookies);
         void onError(String code);
+        default void onDiagnostic(String code) {}
     }
     private static final IdentityHashMap<Object, Pending> PENDING = new IdentityHashMap<Object, Pending>();
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
@@ -109,8 +110,9 @@ public final class CredentialCookieBridge {
         if (pending == null || pending.canceled) return;
         final ArrayList<CredentialCookiePolicy.Cookie> selected = new ArrayList<CredentialCookiePolicy.Cookie>();
         String failure = null;
+        String diagnostic = null;
         try {
-            if (nativeCookies == null) throw new IllegalArgumentException("cookie_store_unavailable");
+            if (nativeCookies == null) throw new CookieReadFailure("native_cookie_array_missing");
             Field name = null, value = null, domain = null, path = null, secure = null, httpOnly = null, partition = null;
             int characters = 0;
             String expectedPartitionSite = null;
@@ -121,7 +123,7 @@ public final class CredentialCookieBridge {
                 if (name == null) {
                     Class<?> type = cookie.getClass();
                     if (!"org.chromium.chrome.browser.cookies.CanonicalCookie".equals(type.getName()))
-                        throw new IllegalArgumentException("cookie_schema_mismatch");
+                        throw new CookieReadFailure("native_cookie_schema_mismatch");
                     name = type.getField("a"); value = type.getField("b"); domain = type.getField("c");
                     path = type.getField("d"); secure = type.getField("i"); httpOnly = type.getField("j");
                     partition = type.getField("m");
@@ -137,22 +139,39 @@ public final class CredentialCookieBridge {
                         : CredentialCookiePolicy.allows(pending.request, n, d, p, pk, expectedPartitionSite);
                 if (!allowed) continue;
                 String v = (String) value.get(cookie);
-                if (v == null || v.length() > 16384 || selected.size() >= CredentialCookiePolicy.MAX_COOKIES)
-                    throw new IllegalArgumentException("result_too_large");
+                if (v == null) throw new CookieReadFailure("native_cookie_value_missing");
+                if (v.length() > 16384) throw new CookieReadFailure("native_cookie_value_too_large");
+                if (selected.size() >= CredentialCookiePolicy.MAX_COOKIES) throw new CookieReadFailure("native_cookie_count_exceeded");
                 if (v.isEmpty() || v.indexOf(';') >= 0 || v.indexOf('\r') >= 0 || v.indexOf('\n') >= 0 || v.indexOf(0) >= 0) continue;
                 characters += n.length() + v.length() + d.length() + p.length();
-                if (characters > 65536) throw new IllegalArgumentException("result_too_large");
+                if (characters > 65536) throw new CookieReadFailure("native_cookie_payload_too_large");
                 selected.add(new CredentialCookiePolicy.Cookie(n, v, d, p, secure.getBoolean(cookie), httpOnly.getBoolean(cookie)));
             }
-        } catch (Exception ignored) { failure = "cookie_read_failed"; selected.clear(); }
+        } catch (Exception error) {
+            if (error instanceof CookieReadFailure) diagnostic = error.getMessage();
+            else if (error instanceof NoSuchFieldException) diagnostic = "native_cookie_field_missing";
+            else if (error instanceof IllegalAccessException || error instanceof SecurityException) diagnostic = "native_cookie_field_access_denied";
+            else if (error instanceof IllegalArgumentException || error instanceof ClassCastException) diagnostic = "native_cookie_field_type_invalid";
+            else diagnostic = "native_cookie_projection_failed";
+            failure = "cookie_read_failed";
+            selected.clear();
+        }
         final String error = failure;
+        final String cause = diagnostic;
         MAIN.post(new Runnable() {
             @Override public void run() {
                 if (pending.canceled) { selected.clear(); return; }
-                if (error != null) pending.listener.onError(error);
+                if (error != null) {
+                    pending.listener.onDiagnostic(cause);
+                    pending.listener.onError(error);
+                }
                 else pending.listener.onCookies(selected);
                 selected.clear();
             }
         });
+    }
+
+    private static final class CookieReadFailure extends RuntimeException {
+        CookieReadFailure(String code) { super(code); }
     }
 }
